@@ -1,0 +1,103 @@
+name: PC Virtual AnyDesk
+
+on:
+  workflow_dispatch:
+    inputs:
+      senha:
+        description: "Senha (AnyDesk e do Windows - use 12+ caracteres)"
+        required: true
+        type: string
+      horas:
+        description: "Quantas horas ficar ligado (máx. 6)"
+        required: true
+        default: "2"
+        type: choice
+        options: ["1", "2", "3", "4", "5", "6"]
+
+jobs:
+  pc-virtual:
+    runs-on: windows-2022   # Windows Server 2022
+    timeout-minutes: 360
+
+    steps:
+      - name: Instalar o AnyDesk
+        shell: powershell
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $ProgressPreference = "SilentlyContinue"
+          $dest = "$env:TEMP\AnyDesk.exe"
+          $urls = @(
+            "https://download.anydesk.com/AnyDesk.exe",
+            "https://download.anydesk.com/AnyDesk.exe?src=win"
+          )
+          $ok = $false
+
+          # Tentativa 1: baixar direto (3 URLs, 3 tentativas cada)
+          foreach ($u in $urls) {
+            for ($i = 1; $i -le 3 -and -not $ok; $i++) {
+              try {
+                Invoke-WebRequest -Uri $u -OutFile $dest -UserAgent "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -UseBasicParsing
+                if ((Get-Item $dest).Length -gt 1MB) { $ok = $true; Write-Host "Baixado de $u" }
+              } catch { Write-Host "Falha ($u, tentativa $i): $($_.Exception.Message)"; Start-Sleep -Seconds 5 }
+            }
+            if ($ok) { break }
+          }
+
+          if ($ok) {
+            & $dest --install "C:\Program Files (x86)\AnyDesk" --start-with-win --silent
+          } else {
+            # Tentativa 2: Chocolatey (já vem no runner)
+            Write-Host "Download direto falhou. Instalando via Chocolatey..."
+            choco install anydesk -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Não foi possível instalar o AnyDesk." }
+          }
+
+          Start-Sleep -Seconds 10
+          $svc = Get-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
+          if ($svc -and $svc.Status -ne "Running") { Start-Service "AnyDesk" }
+          Start-Sleep -Seconds 10
+
+      - name: Definir a mesma senha no AnyDesk e no Windows
+        shell: powershell
+        env:
+          SENHA: ${{ inputs.senha }}
+        run: |
+          Write-Host "::add-mask::$env:SENHA"
+          $exe = @(
+            "C:\Program Files (x86)\AnyDesk\AnyDesk.exe",
+            "C:\Program Files\AnyDesk\AnyDesk.exe",
+            "$env:ProgramData\chocolatey\bin\AnyDesk.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exe) { throw "AnyDesk.exe não encontrado." }
+
+          # 1) Senha do AnyDesk (acesso não supervisionado)
+          $arq = Join-Path $env:TEMP "pw.txt"
+          [IO.File]::WriteAllText($arq, $env:SENHA)
+          cmd /c "type `"$arq`" | `"$exe`" --set-password"
+          Remove-Item $arq -Force
+          Write-Host "Senha do AnyDesk definida (código $LASTEXITCODE)."
+
+          # 2) Mesma senha para o usuário do Windows (runneradmin)
+          try {
+            net user runneradmin "$env:SENHA" | Out-Null
+            if ($LASTEXITCODE -eq 0) { Write-Host "Senha do Windows (usuário runneradmin) definida." }
+            else { Write-Host "AVISO: o Windows recusou a senha (muito fraca/curta). Use 12+ caracteres com letras, números e símbolo." }
+          } catch { Write-Host "AVISO: não foi possível definir a senha do Windows." }
+
+          # 3) Mostrar o ID (espera o AnyDesk responder)
+          $id = ""
+          for ($i = 0; $i -lt 12 -and -not $id; $i++) {
+            $id = (& $exe --get-id | Out-String).Trim()
+            if (-not $id) { Start-Sleep -Seconds 5 }
+          }
+          Write-Host "ID DO ANYDESK: $id"
+
+      - name: Manter o PC ligado pelo tempo escolhido
+        shell: powershell
+        env:
+          HORAS: ${{ inputs.horas }}
+        run: |
+          $fim = (Get-Date).AddHours([double]$env:HORAS)
+          Write-Host "PC ativo até $fim (horário do servidor)."
+          while ((Get-Date) -lt $fim) { Start-Sleep -Seconds 60 }
+          Write-Host "Tempo encerrado. Desligando."
